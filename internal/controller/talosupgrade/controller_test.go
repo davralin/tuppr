@@ -1825,6 +1825,8 @@ func TestTalosReconcile_FailedJobButNodeRebooting_TreatedAsRebooting(t *testing.
 		withPhase(tupprv1alpha1.JobPhaseUpgrading),
 	)
 	node := newNode(fakeNodeA, testNodeIP1)
+	node.Spec.Unschedulable = true
+	tu.Spec.Policy.UncordonOnFailure = true
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      testJobNameNodeA,
@@ -1859,68 +1861,342 @@ func TestTalosReconcile_FailedJobButNodeRebooting_TreatedAsRebooting(t *testing.
 	if len(updated.Status.FailedNodes) != 0 {
 		t.Fatalf("expected no failed nodes while rebooting, got: %v", updated.Status.FailedNodes)
 	}
+	updatedNode := &corev1.Node{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+		t.Fatalf("failed to get node: %v", err)
+	}
+	if !updatedNode.Spec.Unschedulable {
+		t.Error("expected node to remain cordoned while rebooting")
+	}
 }
 
-func TestTalosReconcile_FailedOffTargetJobWithOldVersion_FailsImmediately(t *testing.T) {
+func TestTalosReconcile_FailedOffTargetJobWithOldVersion_WaitsForStableReadyBeforeUncordon(t *testing.T) {
+	for _, uncordonOnFailure := range []bool{false, true} {
+		name := "disabled"
+		if uncordonOnFailure {
+			name = "enabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			scheme := newTestScheme()
+			tu := newTalosUpgrade(testUpgradeName,
+				withFinalizer,
+				withPhase(tupprv1alpha1.JobPhaseUpgrading),
+			)
+			tu.Spec.Policy.UncordonOnFailure = uncordonOnFailure
+			tu.Spec.Policy.NoDrain = true
+			node := newNode(fakeNodeA, testNodeIP1)
+			node.Spec.Unschedulable = true
+			now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+			node.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-time.Hour))
+			job := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      testJobNameNodeA,
+					Namespace: testNamespace,
+					UID:       "job-uid",
+					Labels: map[string]string{
+						appLabelKey:         talosUpgradeAppName,
+						appInstanceLabelKey: testUpgradeName,
+						appPartOfLabelKey:   appPartOfTuppr,
+						targetNodeLabelKey:  fakeNodeA,
+					},
+				},
+				Spec:   batchv1.JobSpec{BackoffLimit: ptr.To(int32(2)), Template: corev1.PodTemplateSpec{}},
+				Status: failedJobStatus(2),
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-upgrade-node-a-pod",
+					Namespace: testNamespace,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "batch/v1",
+						Kind:       "Job",
+						Name:       job.Name,
+						UID:        job.UID,
+						Controller: ptr.To(true),
+					}},
+				},
+				Spec: corev1.PodSpec{NodeName: fakeNodeB},
+			}
+			tc := &mockTalosClient{
+				nodeVersions: map[string]string{testNodeIP1: testV110Talos},
+			}
+			cl := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(tu, node, newNode(fakeNodeB, testNodeIP2), job, pod).WithStatusSubresource(tu).Build()
+			r := newTalosReconciler(cl, scheme, tc, &mockHealthChecker{})
+			clock := &fixedClock{t: now}
+			r.Now = clock
+
+			result := reconcileTalos(t, r, testUpgradeName)
+			wantRequeue := 10 * time.Minute
+			if uncordonOnFailure {
+				wantRequeue = failedUncordonPollInterval
+			}
+			if result.RequeueAfter != wantRequeue {
+				t.Fatalf("expected %s failed requeue, got: %v", wantRequeue, result.RequeueAfter)
+			}
+
+			updated := getTalosUpgrade(t, cl, testUpgradeName)
+			if updated.Status.Phase != tupprv1alpha1.JobPhaseFailed {
+				t.Fatalf("expected phase Failed, got: %s", updated.Status.Phase)
+			}
+			if len(updated.Status.FailedNodes) != 1 || updated.Status.FailedNodes[0].NodeName != fakeNodeA {
+				t.Fatalf("expected %s to be failed, got: %v", fakeNodeA, updated.Status.FailedNodes)
+			}
+			if !strings.Contains(updated.Status.FailedNodes[0].LastError, "remained at "+testV110Talos) {
+				t.Fatalf("expected previous version in failure, got: %s", updated.Status.FailedNodes[0].LastError)
+			}
+			if len(updated.Status.RebootingNodes) != 0 {
+				t.Fatalf("expected no reboot tracking, got: %v", updated.Status.RebootingNodes)
+			}
+			if uncordonOnFailure {
+				if updated.Status.FailedNodes[0].UncordonDeadline == nil || !updated.Status.FailedNodes[0].UncordonDeadline.Time.Equal(now.Add(failedUncordonWindow)) {
+					t.Fatalf("expected persisted uncordon deadline, got: %v", updated.Status.FailedNodes[0].UncordonDeadline)
+				}
+				if updated.Status.FailedNodes[0].UncordonReadySince == nil || !updated.Status.FailedNodes[0].UncordonReadySince.Time.Equal(now) {
+					t.Fatalf("expected readiness stability timer to start at %s, got: %v", now, updated.Status.FailedNodes[0].UncordonReadySince)
+				}
+			}
+			updatedNode := &corev1.Node{}
+			if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+				t.Fatalf("failed to get node: %v", err)
+			}
+			if !updatedNode.Spec.Unschedulable {
+				t.Error("expected node to stay cordoned until Ready has been stable for one minute")
+			}
+			if got := updatedNode.Status.Conditions[0]; got.Status != corev1.ConditionTrue || !got.LastTransitionTime.Time.Equal(now.Add(-time.Hour)) {
+				t.Errorf("expected NodeReady condition to remain unchanged, got: %+v", got)
+			}
+
+			if uncordonOnFailure {
+				clock.t = now.Add(30 * time.Second)
+				result = reconcileTalos(t, r, testUpgradeName)
+				if result.RequeueAfter != failedUncordonPollInterval {
+					t.Fatalf("expected another readiness poll after 30s, got: %v", result.RequeueAfter)
+				}
+
+				clock.t = now.Add(failedUncordonReadyStability)
+				result = reconcileTalos(t, r, testUpgradeName)
+				if result.RequeueAfter != 5*time.Minute {
+					t.Fatalf("expected normal terminal requeue after uncordon, got: %v", result.RequeueAfter)
+				}
+
+				if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+					t.Fatalf("failed to get node after stable readiness: %v", err)
+				}
+				if updatedNode.Spec.Unschedulable {
+					t.Error("expected node to be uncordoned after one minute of Ready")
+				}
+				if got := updatedNode.Status.Conditions[0]; got.Status != corev1.ConditionTrue || !got.LastTransitionTime.Time.Equal(now.Add(-time.Hour)) {
+					t.Errorf("expected uncordon to leave NodeReady unchanged, got: %+v", got)
+				}
+				updated = getTalosUpgrade(t, cl, testUpgradeName)
+				if !updated.Status.FailedNodes[0].UncordonFinished {
+					t.Error("expected uncordon readiness processing to be marked finished")
+				}
+			} else if got, want := updatedNode.Spec.Unschedulable, true; got != want {
+				t.Errorf("node cordoned = %t, want %t", got, want)
+			}
+		})
+	}
+}
+
+func TestTalosReconcile_FailedUncordonResetsStabilityAfterReadyTransition(t *testing.T) {
 	scheme := newTestScheme()
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 	tu := newTalosUpgrade(testUpgradeName,
 		withFinalizer,
-		withPhase(tupprv1alpha1.JobPhaseUpgrading),
+		withPhase(tupprv1alpha1.JobPhaseFailed),
+		withFailedNodes(fakeNodeA),
 	)
+	tu.Spec.Policy.UncordonOnFailure = true
+	deadline := metav1.NewTime(now.Add(failedUncordonWindow))
+	tu.Status.FailedNodes[0].UncordonDeadline = &deadline
+
 	node := newNode(fakeNodeA, testNodeIP1)
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      testJobNameNodeA,
-			Namespace: testNamespace,
-			UID:       "job-uid",
-			Labels: map[string]string{
-				appLabelKey:         talosUpgradeAppName,
-				appInstanceLabelKey: testUpgradeName,
-				appPartOfLabelKey:   appPartOfTuppr,
-				targetNodeLabelKey:  fakeNodeA,
-			},
-		},
-		Spec:   batchv1.JobSpec{BackoffLimit: ptr.To(int32(2)), Template: corev1.PodTemplateSpec{}},
-		Status: failedJobStatus(2),
-	}
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-upgrade-node-a-pod",
-			Namespace: testNamespace,
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "batch/v1",
-				Kind:       "Job",
-				Name:       job.Name,
-				UID:        job.UID,
-				Controller: ptr.To(true),
-			}},
-		},
-		Spec: corev1.PodSpec{NodeName: fakeNodeB},
-	}
-	tc := &mockTalosClient{
-		nodeVersions: map[string]string{testNodeIP1: testV110Talos},
-	}
+	node.Spec.Unschedulable = true
+	node.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-2 * time.Minute))
 	cl := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(tu, node, job, pod).WithStatusSubresource(tu).Build()
-	r := newTalosReconciler(cl, scheme, tc, &mockHealthChecker{})
+		WithObjects(tu, node).WithStatusSubresource(tu).Build()
+	r := newTalosReconciler(cl, scheme, &mockTalosClient{}, &mockHealthChecker{})
+	clock := &fixedClock{t: now}
+	r.Now = clock
+
+	if result := reconcileTalos(t, r, testUpgradeName); result.RequeueAfter != failedUncordonPollInterval {
+		t.Fatalf("expected initial readiness poll requeue, got: %v", result.RequeueAfter)
+	}
+	updated := getTalosUpgrade(t, cl, testUpgradeName)
+	if got := updated.Status.FailedNodes[0].UncordonReadySince; got == nil || !got.Time.Equal(now) {
+		t.Fatalf("expected stability to start when Ready is first observed, got: %v", got)
+	}
+
+	// A newer Ready transition means the node briefly left Ready between polls;
+	// restart the stability interval from this observation of its recovery.
+	clock.t = now.Add(30 * time.Second)
+	updatedNode := &corev1.Node{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+		t.Fatalf("failed to get node: %v", err)
+	}
+	updatedNode.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(20 * time.Second))
+	if err := cl.Status().Update(context.Background(), updatedNode); err != nil {
+		t.Fatalf("failed to simulate readiness transition: %v", err)
+	}
+	if result := reconcileTalos(t, r, testUpgradeName); result.RequeueAfter != failedUncordonPollInterval {
+		t.Fatalf("expected readiness poll after transition, got: %v", result.RequeueAfter)
+	}
+	updated = getTalosUpgrade(t, cl, testUpgradeName)
+	if got := updated.Status.FailedNodes[0].UncordonReadySince; got == nil || !got.Time.Equal(now.Add(30*time.Second)) {
+		t.Fatalf("expected stability to reset when the newer transition is observed, got: %v", got)
+	}
+
+	clock.t = now.Add(time.Minute)
+	if result := reconcileTalos(t, r, testUpgradeName); result.RequeueAfter != failedUncordonPollInterval {
+		t.Fatalf("expected node to remain cordoned before one stable minute, got: %v", result.RequeueAfter)
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+		t.Fatalf("failed to get node before stable interval: %v", err)
+	}
+	if !updatedNode.Spec.Unschedulable {
+		t.Fatal("expected node to remain cordoned until readiness is stable")
+	}
+
+	clock.t = now.Add(90 * time.Second)
+	if result := reconcileTalos(t, r, testUpgradeName); result.RequeueAfter != 5*time.Minute {
+		t.Fatalf("expected normal failed-state requeue after stable readiness, got: %v", result.RequeueAfter)
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+		t.Fatalf("failed to get node after stable interval: %v", err)
+	}
+	if updatedNode.Spec.Unschedulable {
+		t.Error("expected node to be uncordoned after one minute of stable readiness")
+	}
+}
+
+func TestTalosReconcile_FailedUncordonWaitsForReadyCondition(t *testing.T) {
+	tests := []struct {
+		name   string
+		status *corev1.ConditionStatus
+	}{
+		{name: "false", status: ptr.To(corev1.ConditionFalse)},
+		{name: "unknown", status: ptr.To(corev1.ConditionUnknown)},
+		{name: "missing"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := newTestScheme()
+			now := time.Date(2026, 3, 5, 6, 7, 8, 0, time.UTC)
+			tu := newTalosUpgrade(testUpgradeName,
+				withFinalizer,
+				withPhase(tupprv1alpha1.JobPhaseFailed),
+				withFailedNodes(fakeNodeA),
+			)
+			tu.Spec.Policy.UncordonOnFailure = true
+			deadline := metav1.NewTime(now.Add(failedUncordonWindow))
+			readySince := metav1.NewTime(now.Add(-30 * time.Second))
+			tu.Status.FailedNodes[0].UncordonDeadline = &deadline
+			tu.Status.FailedNodes[0].UncordonReadySince = &readySince
+
+			node := newNode(fakeNodeA, testNodeIP1)
+			node.Spec.Unschedulable = true
+			if tt.status == nil {
+				node.Status.Conditions = nil
+			} else {
+				node.Status.Conditions[0].Status = *tt.status
+			}
+			cl := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(tu, node).WithStatusSubresource(tu).Build()
+			r := newTalosReconciler(cl, scheme, &mockTalosClient{}, &mockHealthChecker{})
+			r.Now = &fixedClock{t: now}
+
+			result := reconcileTalos(t, r, testUpgradeName)
+			if result.RequeueAfter != failedUncordonPollInterval {
+				t.Fatalf("expected readiness retry after non-ready observation, got: %v", result.RequeueAfter)
+			}
+
+			updated := getTalosUpgrade(t, cl, testUpgradeName)
+			failedNode := updated.Status.FailedNodes[0]
+			if failedNode.UncordonReadySince != nil {
+				t.Errorf("expected stable-ready timer to reset, got: %v", failedNode.UncordonReadySince)
+			}
+			if failedNode.UncordonFinished {
+				t.Error("expected readiness processing to remain pending")
+			}
+			updatedNode := &corev1.Node{}
+			if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+				t.Fatalf("failed to get node: %v", err)
+			}
+			if !updatedNode.Spec.Unschedulable {
+				t.Error("expected node to remain cordoned without a Ready=True condition")
+			}
+			if tt.status == nil && len(updatedNode.Status.Conditions) != 0 {
+				t.Errorf("expected missing Ready condition to remain missing, got: %+v", updatedNode.Status.Conditions)
+			} else if tt.status != nil && updatedNode.Status.Conditions[0].Status != *tt.status {
+				t.Errorf("expected Ready condition %s to remain unchanged, got: %s", *tt.status, updatedNode.Status.Conditions[0].Status)
+			}
+		})
+	}
+}
+
+func TestTalosReconcile_FailedUncordonRetriesPatchFailure(t *testing.T) {
+	scheme := newTestScheme()
+	now := time.Date(2026, 3, 6, 7, 8, 9, 0, time.UTC)
+	tu := newTalosUpgrade(testUpgradeName,
+		withFinalizer,
+		withPhase(tupprv1alpha1.JobPhaseFailed),
+		withFailedNodes(fakeNodeA),
+	)
+	tu.Spec.Policy.UncordonOnFailure = true
+	deadline := metav1.NewTime(now.Add(failedUncordonWindow))
+	readySince := metav1.NewTime(now.Add(-failedUncordonReadyStability))
+	tu.Status.FailedNodes[0].UncordonDeadline = &deadline
+	tu.Status.FailedNodes[0].UncordonReadySince = &readySince
+
+	node := newNode(fakeNodeA, testNodeIP1)
+	node.Spec.Unschedulable = true
+	failPatch := true
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(tu, node).WithStatusSubresource(tu).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*corev1.Node); ok && failPatch {
+					return fmt.Errorf("simulated node patch failure")
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := newTalosReconciler(cl, scheme, &mockTalosClient{}, &mockHealthChecker{})
+	r.Now = &fixedClock{t: now}
 
 	result := reconcileTalos(t, r, testUpgradeName)
-	if result.RequeueAfter != 10*time.Minute {
-		t.Fatalf("expected 10m failed requeue, got: %v", result.RequeueAfter)
+	if result.RequeueAfter != failedUncordonPollInterval {
+		t.Fatalf("expected readiness retry after patch failure, got: %v", result.RequeueAfter)
+	}
+	updated := getTalosUpgrade(t, cl, testUpgradeName)
+	if updated.Status.FailedNodes[0].UncordonFinished {
+		t.Fatal("expected failed Node patch to remain pending")
+	}
+	updatedNode := &corev1.Node{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+		t.Fatalf("failed to get node: %v", err)
+	}
+	if !updatedNode.Spec.Unschedulable {
+		t.Fatal("expected node to remain cordoned after failed patch")
 	}
 
-	updated := getTalosUpgrade(t, cl, testUpgradeName)
-	if updated.Status.Phase != tupprv1alpha1.JobPhaseFailed {
-		t.Fatalf("expected phase Failed, got: %s", updated.Status.Phase)
+	failPatch = false
+	result = reconcileTalos(t, r, testUpgradeName)
+	if result.RequeueAfter != 5*time.Minute {
+		t.Fatalf("expected normal terminal requeue after successful retry, got: %v", result.RequeueAfter)
 	}
-	if len(updated.Status.FailedNodes) != 1 || updated.Status.FailedNodes[0].NodeName != fakeNodeA {
-		t.Fatalf("expected %s to be failed, got: %v", fakeNodeA, updated.Status.FailedNodes)
+	updated = getTalosUpgrade(t, cl, testUpgradeName)
+	if !updated.Status.FailedNodes[0].UncordonFinished {
+		t.Error("expected successful uncordon retry to finish readiness processing")
 	}
-	if !strings.Contains(updated.Status.FailedNodes[0].LastError, "remained at "+testV110Talos) {
-		t.Fatalf("expected previous version in failure, got: %s", updated.Status.FailedNodes[0].LastError)
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+		t.Fatalf("failed to get node after retry: %v", err)
 	}
-	if len(updated.Status.RebootingNodes) != 0 {
-		t.Fatalf("expected no reboot tracking, got: %v", updated.Status.RebootingNodes)
+	if updatedNode.Spec.Unschedulable {
+		t.Error("expected node to be uncordoned after the retry succeeded")
 	}
 }
 
@@ -4898,20 +5174,29 @@ func TestTalosReconcile_RebootingNodeAfterJobGC_KeepsWaiting(t *testing.T) {
 
 func TestTalosReconcile_RebootingNodeAfterJobGC_TimesOut(t *testing.T) {
 	scheme := newTestScheme()
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	tu := newTalosUpgrade(testUpgradeName,
 		withFinalizer,
 		withPhase(tupprv1alpha1.JobPhaseRebooting),
-		withRebootingNodes(time.Now().Add(-time.Minute), fakeNodeA),
+		withRebootingNodes(now.Add(-time.Minute), fakeNodeA),
 	)
 	node := newNode(fakeNodeA, testNodeIP1)
+	node.Spec.Unschedulable = true
+	node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	tu.Spec.Policy.UncordonOnFailure = true
 	tc := &mockTalosClient{
 		checkReadyErr: fmt.Errorf("connection refused"),
 	}
 	cl := fake.NewClientBuilder().WithScheme(scheme).
 		WithObjects(tu, node).WithStatusSubresource(tu).Build()
 	r := newTalosReconciler(cl, scheme, tc, &mockHealthChecker{})
+	clock := &fixedClock{t: now}
+	r.Now = clock
 
-	reconcileTalos(t, r, testUpgradeName)
+	result := reconcileTalos(t, r, testUpgradeName)
+	if result.RequeueAfter != failedUncordonPollInterval {
+		t.Fatalf("expected 30s readiness check requeue, got: %v", result.RequeueAfter)
+	}
 
 	updated := getTalosUpgrade(t, cl, testUpgradeName)
 	if updated.Status.Phase != tupprv1alpha1.JobPhaseFailed {
@@ -4925,6 +5210,38 @@ func TestTalosReconcile_RebootingNodeAfterJobGC_TimesOut(t *testing.T) {
 	}
 	if len(updated.Status.RebootingNodes) != 0 {
 		t.Fatalf("expected reboot tracking cleared, got: %v", updated.Status.RebootingNodes)
+	}
+	if updated.Status.FailedNodes[0].UncordonDeadline == nil || !updated.Status.FailedNodes[0].UncordonDeadline.Time.Equal(now.Add(failedUncordonWindow)) {
+		t.Fatalf("expected five-minute readiness deadline, got: %v", updated.Status.FailedNodes[0].UncordonDeadline)
+	}
+	updatedNode := &corev1.Node{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+		t.Fatalf("failed to get node: %v", err)
+	}
+	if !updatedNode.Spec.Unschedulable {
+		t.Error("expected NotReady node to remain cordoned during the readiness window")
+	}
+	if got := updatedNode.Status.Conditions[0].Status; got != corev1.ConditionFalse {
+		t.Errorf("expected NodeReady to remain False, got: %s", got)
+	}
+
+	clock.t = now.Add(failedUncordonWindow)
+	result = reconcileTalos(t, r, testUpgradeName)
+	if result.RequeueAfter != 5*time.Minute {
+		t.Fatalf("expected ordinary terminal requeue after readiness window, got: %v", result.RequeueAfter)
+	}
+	updated = getTalosUpgrade(t, cl, testUpgradeName)
+	if !updated.Status.FailedNodes[0].UncordonFinished {
+		t.Error("expected readiness window to finish without uncordoning")
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: fakeNodeA}, updatedNode); err != nil {
+		t.Fatalf("failed to get node after readiness deadline: %v", err)
+	}
+	if !updatedNode.Spec.Unschedulable {
+		t.Error("expected node to stay cordoned after readiness window expires")
+	}
+	if got := updatedNode.Status.Conditions[0].Status; got != corev1.ConditionFalse {
+		t.Errorf("expected controller not to modify NodeReady, got: %s", got)
 	}
 }
 

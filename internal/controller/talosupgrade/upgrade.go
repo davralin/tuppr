@@ -37,6 +37,10 @@ const (
 	volumeDetachTimeout = 2 * time.Minute
 	// volumeDetachPollInterval is how often the detach wait polls VolumeAttachments.
 	volumeDetachPollInterval = 5 * time.Second
+	// Failed nodes must be Ready for a full stability interval before uncordoning.
+	failedUncordonWindow         = 5 * time.Minute
+	failedUncordonPollInterval   = 30 * time.Second
+	failedUncordonReadyStability = time.Minute
 )
 
 func (r *Reconciler) processUpgrade(ctx context.Context, talosUpgrade *tupprv1alpha1.TalosUpgrade) (ctrl.Result, error) {
@@ -44,13 +48,18 @@ func (r *Reconciler) processUpgrade(ctx context.Context, talosUpgrade *tupprv1al
 	ctx = log.IntoContext(ctx, logger)
 
 	logger.V(1).Info("Starting upgrade processing")
+	uncordonPending := r.reconcileFailedNodeUncordons(ctx, talosUpgrade)
 
 	suspended, suspendErr := r.handleSuspendAnnotation(ctx, talosUpgrade)
 	// The silence leases ride every reconcile pass: extended while the run is
 	// active, expired when it parks, suspends, or finishes.
 	r.syncAlertSilences(ctx, talosUpgrade, suspended)
 	if suspendErr != nil || suspended {
-		return ctrl.Result{RequeueAfter: time.Minute * 30}, suspendErr
+		requeueAfter := 30 * time.Minute
+		if uncordonPending {
+			requeueAfter = failedUncordonPollInterval
+		}
+		return ctrl.Result{RequeueAfter: requeueAfter}, suspendErr
 	}
 
 	if resetRequested, err := r.handleResetAnnotation(ctx, talosUpgrade); err != nil || resetRequested {
@@ -60,51 +69,8 @@ func (r *Reconciler) processUpgrade(ctx context.Context, talosUpgrade *tupprv1al
 	if reset, err := r.handleGenerationChange(ctx, talosUpgrade); err != nil || reset {
 		return ctrl.Result{RequeueAfter: time.Second * 30}, err
 	}
-
 	if talosUpgrade.Status.Phase.IsTerminal() {
-		if talosUpgrade.Status.Phase == tupprv1alpha1.JobPhaseFailed {
-			logger.V(1).Info("Talos upgrade in terminal state, skipping", "phase", talosUpgrade.Status.Phase)
-			return ctrl.Result{RequeueAfter: time.Minute * 5}, nil
-		}
-		// Unreachable nodes are ignored here: a completed upgrade shouldn't
-		// restart (or error) because a node went offline afterwards.
-		nextNodes, _, err := r.findNextNodes(ctx, talosUpgrade, 1)
-		if err != nil {
-			return r.reportReconcileError(ctx, talosUpgrade, upgradeaudit.ReasonFindNextNodes, "re-check nodes for restart", time.Minute*5, err), nil
-		}
-		if len(nextNodes) == 0 {
-			return ctrl.Result{RequeueAfter: time.Hour}, nil
-		}
-		targetVersion := talosUpgrade.Spec.Talos.Version
-		cycles := talosUpgrade.Status.CompletionCycles
-		if cycles >= upgradeaudit.MaxCompletionCycles {
-			message := fmt.Sprintf(
-				"Node(s) never converged to %s after %d completion cycles; add the %s annotation or bump the spec to retry",
-				targetVersion, cycles, constants.ResetAnnotation,
-			)
-			logger.Info("Completion cycles exhausted, marking upgrade Failed", "targetVersion", targetVersion, "cycles", cycles)
-			if err := r.setPhase(ctx, talosUpgrade, tupprv1alpha1.JobPhaseFailed, message); err != nil {
-				return ctrl.Result{}, fmt.Errorf("set Failed phase after exhausting completion cycles: %w", err)
-			}
-			return ctrl.Result{RequeueAfter: time.Hour}, nil
-		}
-		logger.Info("Node detected requiring upgrade after completion, restarting campaign", "node", nextNodes[0], "cycle", cycles+1)
-		if err := r.setPhaseWithUpdates(ctx, talosUpgrade, tupprv1alpha1.JobPhasePending, "", nil, "New node detected, restarting upgrade", map[string]any{
-			statusCompletedNodes:   []string{},
-			statusFailedNodes:      []tupprv1alpha1.NodeUpgradeStatus{},
-			statusRebootingNodes:   []tupprv1alpha1.NodeRebootStatus{},
-			statusPreHookIndex:     0,
-			statusPostHookIndex:    0,
-			statusPreHookFailed:    false,
-			statusPrePulledNodes:   []tupprv1alpha1.PrePulledNode{},
-			statusPrePullFailure:   nil,
-			statusCompletionCycles: cycles + 1,
-		}); err != nil {
-			return ctrl.Result{}, fmt.Errorf("re-enter Pending after completion: %w", err)
-		}
-		talosUpgrade.Status.CompletionCycles = cycles + 1
-		resetRunProgress(&talosUpgrade.Status)
-		return ctrl.Result{RequeueAfter: time.Second * 5}, nil
+		return r.processTerminalUpgrade(ctx, talosUpgrade, uncordonPending)
 	}
 
 	switch talosUpgrade.Status.Phase {
@@ -114,6 +80,9 @@ func (r *Reconciler) processUpgrade(ctx context.Context, talosUpgrade *tupprv1al
 			return result, err
 		}
 		if !done {
+			if uncordonPending && (result.RequeueAfter == 0 || result.RequeueAfter > failedUncordonPollInterval) {
+				result.RequeueAfter = failedUncordonPollInterval
+			}
 			return result, nil
 		}
 		if talosUpgrade.Status.PreHookFailed {
@@ -130,6 +99,9 @@ func (r *Reconciler) processUpgrade(ctx context.Context, talosUpgrade *tupprv1al
 			return result, err
 		}
 		if !done {
+			if uncordonPending && (result.RequeueAfter == 0 || result.RequeueAfter > failedUncordonPollInterval) {
+				result.RequeueAfter = failedUncordonPollInterval
+			}
 			return result, nil
 		}
 		return r.completeUpgrade(ctx, talosUpgrade)
@@ -164,6 +136,57 @@ func (r *Reconciler) processUpgrade(ctx context.Context, talosUpgrade *tupprv1al
 	}
 
 	return r.processNextBatch(ctx, talosUpgrade)
+}
+
+func (r *Reconciler) processTerminalUpgrade(ctx context.Context, talosUpgrade *tupprv1alpha1.TalosUpgrade, uncordonPending bool) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	if talosUpgrade.Status.Phase == tupprv1alpha1.JobPhaseFailed {
+		if uncordonPending {
+			return ctrl.Result{RequeueAfter: failedUncordonPollInterval}, nil
+		}
+		logger.V(1).Info("Talos upgrade in terminal state, skipping", "phase", talosUpgrade.Status.Phase)
+		return ctrl.Result{RequeueAfter: time.Minute * 5}, nil
+	}
+
+	// Unreachable nodes are ignored here: a completed upgrade shouldn't
+	// restart (or error) because a node went offline afterwards.
+	nextNodes, _, err := r.findNextNodes(ctx, talosUpgrade, 1)
+	if err != nil {
+		return r.reportReconcileError(ctx, talosUpgrade, upgradeaudit.ReasonFindNextNodes, "re-check nodes for restart", time.Minute*5, err), nil
+	}
+	if len(nextNodes) == 0 {
+		return ctrl.Result{RequeueAfter: time.Hour}, nil
+	}
+	targetVersion := talosUpgrade.Spec.Talos.Version
+	cycles := talosUpgrade.Status.CompletionCycles
+	if cycles >= upgradeaudit.MaxCompletionCycles {
+		message := fmt.Sprintf(
+			"Node(s) never converged to %s after %d completion cycles; add the %s annotation or bump the spec to retry",
+			targetVersion, cycles, constants.ResetAnnotation,
+		)
+		logger.Info("Completion cycles exhausted, marking upgrade Failed", "targetVersion", targetVersion, "cycles", cycles)
+		if err := r.setPhase(ctx, talosUpgrade, tupprv1alpha1.JobPhaseFailed, message); err != nil {
+			return ctrl.Result{}, fmt.Errorf("set Failed phase after exhausting completion cycles: %w", err)
+		}
+		return ctrl.Result{RequeueAfter: time.Hour}, nil
+	}
+	logger.Info("Node detected requiring upgrade after completion, restarting campaign", "node", nextNodes[0], "cycle", cycles+1)
+	if err := r.setPhaseWithUpdates(ctx, talosUpgrade, tupprv1alpha1.JobPhasePending, "", nil, "New node detected, restarting upgrade", map[string]any{
+		statusCompletedNodes:   []string{},
+		statusFailedNodes:      []tupprv1alpha1.NodeUpgradeStatus{},
+		statusRebootingNodes:   []tupprv1alpha1.NodeRebootStatus{},
+		statusPreHookIndex:     0,
+		statusPostHookIndex:    0,
+		statusPreHookFailed:    false,
+		statusPrePulledNodes:   []tupprv1alpha1.PrePulledNode{},
+		statusPrePullFailure:   nil,
+		statusCompletionCycles: cycles + 1,
+	}); err != nil {
+		return ctrl.Result{}, fmt.Errorf("re-enter Pending after completion: %w", err)
+	}
+	talosUpgrade.Status.CompletionCycles = cycles + 1
+	resetRunProgress(&talosUpgrade.Status)
+	return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 }
 
 // maybeEnterPreHook transitions to PreHook phase if pre-hooks are configured
@@ -353,6 +376,9 @@ func (r *Reconciler) completeUpgrade(ctx context.Context, talosUpgrade *tupprv1a
 
 	if err := r.setPhase(ctx, talosUpgrade, phase, message); err != nil {
 		return ctrl.Result{}, fmt.Errorf("update completion phase: %w", err)
+	}
+	if phase == tupprv1alpha1.JobPhaseFailed && r.reconcileFailedNodeUncordons(ctx, talosUpgrade) {
+		return ctrl.Result{RequeueAfter: failedUncordonPollInterval}, nil
 	}
 	return ctrl.Result{RequeueAfter: time.Minute * 5}, nil
 }
@@ -1193,10 +1219,15 @@ func (r *Reconciler) verifyNodeUpgrade(ctx context.Context, talosUpgrade *tupprv
 
 // isNodeReady returns true if the node has a Ready condition set to True.
 func isNodeReady(node *corev1.Node) bool {
-	for _, cond := range node.Status.Conditions {
-		if cond.Type == corev1.NodeReady {
-			return cond.Status == corev1.ConditionTrue
+	cond := nodeReadyCondition(node)
+	return cond != nil && cond.Status == corev1.ConditionTrue
+}
+
+func nodeReadyCondition(node *corev1.Node) *corev1.NodeCondition {
+	for i := range node.Status.Conditions {
+		if node.Status.Conditions[i].Type == corev1.NodeReady {
+			return &node.Status.Conditions[i]
 		}
 	}
-	return false
+	return nil
 }

@@ -213,6 +213,9 @@ func (r *Reconciler) handleBatchJobStatus(ctx context.Context, talosUpgrade *tup
 		}
 
 		r.MetricsReporter.RecordActiveJobs(metrics.UpgradeTypeTalos, 0)
+		if r.reconcileFailedNodeUncordons(ctx, talosUpgrade) {
+			return ctrl.Result{RequeueAfter: failedUncordonPollInterval}, nil
+		}
 		return ctrl.Result{RequeueAfter: time.Minute * 10}, nil
 	}
 
@@ -362,27 +365,138 @@ func (r *Reconciler) completeNodeUpgrade(ctx context.Context, talosUpgrade *tupp
 // Policy.WaitForVolumeDetach), or it's a single node (where Talos's own upgrade
 // drain may leave the only node cordoned).
 func (r *Reconciler) ensureNodeUncordoned(ctx context.Context, talosUpgrade *tupprv1alpha1.TalosUpgrade, nodeName string) {
-	logger := log.FromContext(ctx)
-
 	if !talosUpgrade.Spec.DrainEnabled() && !talosUpgrade.Spec.Policy.WaitForVolumeDetach && !r.isSelfHostedUpgrade(ctx) {
 		return
 	}
 
+	if r.uncordonNode(ctx, nodeName) {
+		log.FromContext(ctx).Info("Uncordoned node after successful upgrade", "node", nodeName)
+	}
+}
+
+func (r *Reconciler) uncordonNode(ctx context.Context, nodeName string) bool {
+	logger := log.FromContext(ctx)
 	node := &corev1.Node{}
 	if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
 		logger.Error(err, "Failed to get node for uncordon", "node", nodeName)
-		return
+		return false
 	}
+	return r.uncordonNodeObject(ctx, node)
+}
+
+func (r *Reconciler) uncordonNodeObject(ctx context.Context, node *corev1.Node) bool {
+	logger := log.FromContext(ctx)
 	if !node.Spec.Unschedulable {
-		return
+		return false
 	}
 
 	patch := []byte(`{"spec":{"unschedulable":false}}`)
 	if err := r.Patch(ctx, node, client.RawPatch(types.MergePatchType, patch)); err != nil {
-		logger.Error(err, "Failed to uncordon node", "node", nodeName)
-		return
+		logger.Error(err, "Failed to uncordon node", "node", node.Name)
+		return false
 	}
-	logger.Info("Uncordoned node after successful upgrade", "node", nodeName)
+	return true
+}
+
+// reconcileFailedNodeUncordons waits for failed nodes to report stable
+// Kubernetes readiness before undoing the cordon. Readiness is observed only;
+// this function never changes the NodeReady condition.
+func (r *Reconciler) reconcileFailedNodeUncordons(ctx context.Context, talosUpgrade *tupprv1alpha1.TalosUpgrade) bool {
+	if !talosUpgrade.Spec.Policy.UncordonOnFailure || len(talosUpgrade.Status.FailedNodes) == 0 {
+		return false
+	}
+
+	now := r.Now.Now()
+	failedNodes := slices.Clone(talosUpgrade.Status.FailedNodes)
+	pending := false
+	changed := false
+	logger := log.FromContext(ctx)
+
+	for i := range failedNodes {
+		failedNode := &failedNodes[i]
+		if failedNode.UncordonFinished {
+			continue
+		}
+
+		if failedNode.UncordonDeadline == nil {
+			deadline := metav1.NewTime(now.Add(failedUncordonWindow))
+			failedNode.UncordonDeadline = &deadline
+			changed = true
+		}
+
+		if !now.Before(failedNode.UncordonDeadline.Time) {
+			failedNode.UncordonReadySince = nil
+			failedNode.UncordonFinished = true
+			changed = true
+			logger.Info("Leaving failed node cordoned after readiness window expired", "node", failedNode.NodeName)
+			continue
+		}
+
+		node := &corev1.Node{}
+		if err := r.Get(ctx, types.NamespacedName{Name: failedNode.NodeName}, node); err != nil {
+			if failedNode.UncordonReadySince != nil {
+				failedNode.UncordonReadySince = nil
+				changed = true
+			}
+			logger.V(1).Info("Waiting for failed node to become readable before uncordoning", "node", failedNode.NodeName, "error", err)
+			pending = true
+			continue
+		}
+
+		if !node.Spec.Unschedulable {
+			failedNode.UncordonReadySince = nil
+			failedNode.UncordonFinished = true
+			changed = true
+			continue
+		}
+
+		readyCondition := nodeReadyCondition(node)
+		if readyCondition == nil || readyCondition.Status != corev1.ConditionTrue {
+			if failedNode.UncordonReadySince != nil {
+				failedNode.UncordonReadySince = nil
+				changed = true
+			}
+			pending = true
+			continue
+		}
+
+		if failedNode.UncordonReadySince == nil {
+			readySince := metav1.NewTime(now)
+			failedNode.UncordonReadySince = &readySince
+			changed = true
+		} else if transition := readyCondition.LastTransitionTime.Time; !transition.IsZero() &&
+			transition.After(failedNode.UncordonReadySince.Time) && !transition.After(now) {
+			// A transition newer than our timer means the node left Ready and
+			// recovered between polls. Restart stability from this observation so
+			// the full interval is observed after the recovery.
+			readySince := metav1.NewTime(now)
+			failedNode.UncordonReadySince = &readySince
+			changed = true
+		}
+
+		if now.Sub(failedNode.UncordonReadySince.Time) < failedUncordonReadyStability {
+			pending = true
+			continue
+		}
+
+		if !r.uncordonNodeObject(ctx, node) {
+			pending = true
+			continue
+		}
+		logger.Info("Uncordoned failed node after stable readiness", "node", failedNode.NodeName)
+		failedNode.UncordonFinished = true
+		changed = true
+	}
+
+	if changed {
+		talosUpgrade.Status.FailedNodes = failedNodes
+		if err := r.updateStatus(ctx, talosUpgrade, map[string]any{statusFailedNodes: failedNodes}); err != nil {
+			logger.Error(err, "Failed to persist failed-node uncordon progress")
+			return true
+		}
+	}
+
+	return pending
 }
 
 // processSingleJobFailure handles a single failed job: cleanup labels, record failure.
@@ -398,11 +512,14 @@ func (r *Reconciler) processSingleJobFailure(ctx context.Context, talosUpgrade *
 		NodeName:  nodeName,
 		LastError: lastError,
 	}
+	if talosUpgrade.Spec.Policy.UncordonOnFailure {
+		deadline := metav1.NewTime(r.Now.Now().Add(failedUncordonWindow))
+		nodeStatus.UncordonDeadline = &deadline
+	}
 
 	if err := r.addFailedNode(ctx, talosUpgrade, nodeStatus); err != nil {
 		return fmt.Errorf("add failed node %s: %w", nodeName, err)
 	}
-
 	if err := r.clearRebootTracking(ctx, talosUpgrade, nodeName); err != nil {
 		logger.Error(err, "Failed to clear reboot tracking", "node", nodeName)
 	}

@@ -5082,6 +5082,12 @@ spec:
                     description: Timeout for the per-node talosctl upgrade command
                     pattern: ^([0-9]+[smh])+$
                     type: string
+                  uncordonOnFailure:
+                    default: false
+                    description: |-
+                      UncordonOnFailure uncordons a node after its upgrade has reached a terminal
+                      failure, including when the post-reboot readiness wait times out.
+                    type: boolean
                   waitForVolumeDetach:
                     default: false
                     description: |-
@@ -5322,6 +5328,21 @@ spec:
                       description: Retries is the number of times upgrade was attempted
                       minimum: 0
                       type: integer
+                    uncordonDeadline:
+                      description: UncordonDeadline bounds readiness checks before
+                        a failed node is left cordoned.
+                      format: date-time
+                      type: string
+                    uncordonFinished:
+                      description: |-
+                        UncordonFinished indicates readiness checks completed, either by uncordoning
+                        the node or by leaving it cordoned when the deadline expired.
+                      type: boolean
+                    uncordonReadySince:
+                      description: UncordonReadySince is when the node first reported
+                        Ready during the uncordon window.
+                      format: date-time
+                      type: string
                   required:
                   - nodeName
                   type: object

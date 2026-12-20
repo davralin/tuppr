@@ -43,6 +43,12 @@ type PolicySpec struct {
 	// +optional
 	NoDrain bool `json:"nodrain,omitempty"`
 
+	// UncordonOnFailure uncordons a node after its upgrade has reached a terminal
+	// failure, including when the post-reboot readiness wait times out.
+	// +kubebuilder:default=false
+	// +optional
+	UncordonOnFailure bool `json:"uncordonOnFailure,omitempty"`
+
 	// DrainTimeout bounds talosctl's own node drain (talosctl 1.13+); the upgrade
 	// fails without rebooting when the drain exceeds it. Unset keeps talosctl's
 	// default. Ignored when talosctl's drain is disabled.
@@ -444,6 +450,19 @@ type NodeUpgradeStatus struct {
 	// JobName is the name of the job handling this node's upgrade
 	// +optional
 	JobName string `json:"jobName,omitempty"`
+
+	// UncordonDeadline bounds readiness checks before a failed node is left cordoned.
+	// +optional
+	UncordonDeadline *metav1.Time `json:"uncordonDeadline,omitempty"`
+
+	// UncordonReadySince is when the node first reported Ready during the uncordon window.
+	// +optional
+	UncordonReadySince *metav1.Time `json:"uncordonReadySince,omitempty"`
+
+	// UncordonFinished indicates readiness checks completed, either by uncordoning
+	// the node or by leaving it cordoned when the deadline expired.
+	// +optional
+	UncordonFinished bool `json:"uncordonFinished,omitempty"`
 }
 
 // +kubebuilder:object:root=true
